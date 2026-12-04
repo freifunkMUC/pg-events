@@ -3,7 +3,7 @@ module github.com/freifunkMUC/pg-events
 go 1.26.0
 
 require (
-	github.com/jackc/pgx/v5 v5.12.0
+	github.com/jackc/pgx/v5 v5.13.0
 	github.com/sirupsen/logrus v1.10.2
 )
 
