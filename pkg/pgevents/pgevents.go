@@ -7,12 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	_ "github.com/jackc/pgx/v5/stdlib" // the database/sql driver used for the DDL
+	"github.com/jackc/pgx/v5/stdlib" // the database/sql driver used for the DDL
 	"github.com/sirupsen/logrus"
 )
 
@@ -28,12 +29,36 @@ var pingInterval = time.Minute
 // long is treated as gone, and the listener reconnects.
 var pingTimeout = 10 * time.Second
 
+// connectTimeout bounds one attempt to connect, for each host the connection
+// string names, unless the connection string sets connect_timeout itself. It
+// also bounds the LISTEN that follows. A var so the tests can shorten it.
+var connectTimeout = 30 * time.Second
+
 // The delays between reconnection attempts, doubling from one to the next.
 var (
 	minReconnectDelay = time.Second
 	maxReconnectDelay = time.Minute
 )
 
+// lockTimeout is how long one attempt to install a trigger waits for the lock
+// on the table, and lockRetryDelay how long it then leaves the table alone.
+// See attach. Vars so the tests can shorten them.
+var (
+	lockTimeout    = 2 * time.Second
+	lockRetryDelay = time.Second
+)
+
+// lockNotAvailable is the SQLSTATE of a lock_timeout that ran out.
+const lockNotAvailable = "55P03"
+
+// Listener receives the notifications of the triggers that Attach installs
+// and hands them to the callbacks. It holds one connection that listens and a
+// second one, opened when needed, that installs the function and the triggers.
+//
+// The connection that listens needs a session of its own on the server. A
+// pooler in transaction mode, such as PgBouncer with pool_mode=transaction,
+// accepts the LISTEN and then delivers nothing, without any error: point the
+// connection string at the server itself or at a pool in session mode.
 type Listener struct {
 	closeOnce sync.Once
 	closeErr  error
@@ -54,10 +79,27 @@ type Listener struct {
 	reconnectCallbacks []OnReconnect
 }
 
+// TableEvent says that a table changed.
+//
+// Treat it as a hint, not as data. Postgres lets every role that may connect
+// to the database send a notification with any content on the channel, and
+// table privileges play no part in that. An application that acts on Table,
+// Action or Data as they arrive acts on what anybody may have sent. Take the
+// event as the reason to look, and read what matters from the table.
 type TableEvent struct {
-	Table  string `json:"table"`
-	Action string `json:"action"`
-	Data   string `json:"data"`
+	// Table is the table that was attached. For a partitioned table that is
+	// the table itself, whichever partition the row is in.
+	Table string `json:"table"`
+	// Schema is the schema of that table. It is empty in events from triggers
+	// that an application built with v0.6.2 or older installed.
+	Schema string `json:"schema"`
+	// Partition is the partition the row is in, if the attached table is a
+	// partitioned one, and empty otherwise. A row that moves from one
+	// partition to another is reported as a DELETE in the first and an
+	// INSERT in the second.
+	Partition string `json:"partition"`
+	Action    string `json:"action"`
+	Data      string `json:"data"`
 	// Truncated is set when the event carries no row: it did not fit into a
 	// NOTIFY payload (8000 bytes), or the trigger was installed with
 	// AttachWithoutRow. Data is empty then; read the row from the table if
@@ -74,28 +116,47 @@ const (
 	Delete Action = "DELETE"
 )
 
+// OnEvent is called for every notification on the channel: for all attached
+// tables, also those attached by other applications in the same database.
+// All callbacks get the same *TableEvent; do not change it.
 type OnEvent func(*TableEvent)
 
+// OnReconnect is called after the listener replaced a broken connection and
+// listens again. Notifications sent in between are gone.
 type OnReconnect func()
 
 // OpenListener connects, installs the notify function and starts listening.
 // The context bounds that work - connecting to a database that is not there
 // fails when it runs out - and nothing after it: the listener runs until
 // Close, whatever becomes of the context.
+//
+// Every attempt to connect, now and when the listener reconnects later, ends
+// after connect_timeout from the connection string, or after 30 seconds if
+// the connection string sets none.
 func OpenListener(ctx context.Context, connectionString string) (*Listener, error) {
 	config, err := pgx.ParseConfig(connectionString)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse the connection string: %w", err)
+		return nil, parseFailure(err)
 	}
 
-	db, err := sql.Open("pgx", connectionString)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open sql connection: %w", err)
+	// A connection attempt needs a limit of its own. Without one, an attempt
+	// that reaches something which accepts the connection and then says
+	// nothing - a frozen proxy, a server stopped in its tracks - never ends,
+	// and the listener would wait on it instead of trying again.
+	if config.ConnectTimeout == 0 {
+		config.ConnectTimeout = connectTimeout
 	}
 
-	if err := setup(ctx, db, procedure()); err != nil {
+	db := stdlib.OpenDB(*config)
+
+	if err := installFunction(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("failed to create postgres notify function: %w", err)
+	}
+	if err := dropUnusedLegacyFunction(ctx, db); err != nil {
+		// Nothing depends on this: it is tidying up, and the next start
+		// tries again.
+		logrus.Debugf("pgevents left the notify function of older versions in place: %v", err)
 	}
 
 	// The listener's own context, which Close cancels. It is deliberately not
@@ -123,7 +184,67 @@ func OpenListener(ctx context.Context, connectionString string) (*Listener, erro
 	return l, nil
 }
 
+// parseFailure is the error for a connection string that cannot be parsed.
+//
+// The error of pgx quotes the connection string with the password blanked
+// out, which it can only do where it recognises the password: in a string it
+// could not parse, that is a guess, and "password = secret" or a quoted
+// password with an escaped quote come through as they are. Errors end up in
+// logs, so this one carries no part of the connection string - only which of
+// the fixed reasons pgx gave. For the same reason it does not wrap the error
+// of pgx, whose ConnString field holds the whole string.
+func parseFailure(err error) error {
+	reason := "it is neither a valid URL nor valid keyword/value pairs"
+	text := err.Error()
+	for _, known := range parseFailures {
+		// pgx writes: cannot parse `<connection string>`: <reason> ...
+		if strings.Contains(text, "`: "+known) {
+			reason = known
+		}
+	}
+	for _, known := range parseFailureDetails {
+		if strings.HasSuffix(text, "("+known+")") {
+			reason = known
+		}
+	}
+	return fmt.Errorf("failed to parse the connection string: %s", reason)
+}
+
+// parseFailures are the reasons pgx gives that say what is wrong without
+// repeating a value from the connection string, and parseFailureDetails the
+// more precise ones it may add in parentheses at the end.
+var (
+	parseFailures = []string{
+		"failed to parse as URL",
+		"failed to parse as keyword/value",
+		"invalid port",
+		"invalid connect_timeout",
+		"invalid sslcertmode",
+		"failed to configure TLS",
+		"failed to read service",
+		"invalid require_auth",
+		"invalid min_protocol_version",
+		"invalid max_protocol_version",
+		"unknown target_session_attrs value",
+		"unknown channel_binding value",
+		"could not match",
+	}
+	parseFailureDetails = []string{
+		"sslmode is invalid",
+		"invalid keyword/value",
+		"unterminated quoted string in connection info string",
+	}
+)
+
 // Attach installs a trigger on table that reports inserts, updates and deletes.
+// TRUNCATE is not reported, nor are writes made while triggers are switched
+// off (session_replication_role = replica, as some restores and logical
+// replication do).
+//
+// The role needs the TRIGGER privilege on the table. A table that already has
+// the trigger is left alone. Installing or changing it waits for transactions
+// that wrote to the table and are still open, in short attempts, until the
+// context ends; give the context a deadline.
 func (l *Listener) Attach(ctx context.Context, table string) error {
 	return l.AttachActions(ctx, table, Insert, Update, Delete)
 }
@@ -139,10 +260,7 @@ func (l *Listener) AttachActions(ctx context.Context, table string, actions ...A
 	if err != nil {
 		return fmt.Errorf("failed to attach listener: %w", err)
 	}
-	if err := setup(ctx, l.db, dropTrigger(table), createTrigger(table, ordered, true)); err != nil {
-		return fmt.Errorf("failed to attach listener: %w", err)
-	}
-	return nil
+	return l.attach(ctx, table, ordered, true)
 }
 
 // AttachWithoutRow installs a trigger that reports a change without the row in
@@ -157,10 +275,75 @@ func (l *Listener) AttachWithoutRow(ctx context.Context, table string, actions .
 	if err != nil {
 		return fmt.Errorf("failed to attach listener: %w", err)
 	}
-	if err := setup(ctx, l.db, dropTrigger(table), createTrigger(table, ordered, false)); err != nil {
-		return fmt.Errorf("failed to attach listener: %w", err)
+	return l.attach(ctx, table, ordered, false)
+}
+
+// attach installs the trigger unless the table already has exactly that one.
+//
+// Installing it needs a lock on the table that waits for transactions which
+// wrote to it and are still open, and everybody who wants to write queues up
+// behind whoever waits. So each attempt waits only for lockTimeout, steps
+// aside for lockRetryDelay to let the queue drain, and tries again until the
+// context ends.
+func (l *Listener) attach(ctx context.Context, table string, actions []Action, withRow bool) error {
+	locked := false
+	for {
+		err := l.attachOnce(ctx, table, actions, withRow)
+		if err == nil {
+			return nil
+		}
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == lockNotAvailable {
+			locked = true
+		} else if !locked || ctx.Err() == nil {
+			return fmt.Errorf("failed to attach listener: %w", err)
+		}
+		// The context can also end in the middle of an attempt. If earlier
+		// attempts found the table locked, that is still the reason to give.
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("failed to attach listener: the table stayed locked by other transactions: %w", err)
+		case <-time.After(lockRetryDelay):
+		}
 	}
-	return nil
+}
+
+func (l *Listener) attachOnce(ctx context.Context, table string, actions []Action, withRow bool) error {
+	return inSetupTransaction(ctx, l.db, func(tx *sql.Tx) error {
+		// The name the catalog has for the table goes into the trigger, see
+		// the notify function. A table that is not there is left to CREATE
+		// TRIGGER to complain about.
+		_, name := splitQualified(table)
+		name, schema := identifierName(name), ""
+		err := tx.QueryRowContext(ctx, attachedTable, identifier(table)).Scan(&name, &schema)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		arguments := triggerArguments(withRow, name, schema)
+
+		// Nearly every start finds the trigger of the start before. Leaving it
+		// alone takes no lock on the table at all.
+		var installed int
+		err = tx.QueryRowContext(ctx, triggerIsInstalled,
+			identifier(table), rawTriggerName(table), NotifyFunction+"()",
+			triggerType(actions), storedArguments(arguments),
+		).Scan(&installed)
+		if err != nil {
+			return err
+		}
+		if installed == 1 {
+			return nil
+		}
+
+		// SET LOCAL lasts until the end of this transaction. The value cannot
+		// be a parameter; it is a number of this package.
+		timeout := fmt.Sprintf("SET LOCAL lock_timeout = %d", lockTimeout.Milliseconds())
+		if _, err := tx.ExecContext(ctx, timeout); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, createTrigger(table, actions, arguments))
+		return err
+	})
 }
 
 // normalizeActions validates actions and puts them in a stable order.
@@ -186,11 +369,76 @@ func normalizeActions(actions []Action) ([]Action, error) {
 	return ordered, nil
 }
 
-// setup runs DDL statements in one transaction while holding a
+// installFunction creates the notify function unless it is there already.
+// Leaving an unchanged function alone means a role that does not own it can
+// still start, and the start changes nothing in the catalog.
+func installFunction(ctx context.Context, db *sql.DB) error {
+	return inSetupTransaction(ctx, db, func(tx *sql.Tx) error {
+		var version int
+		if err := tx.QueryRowContext(ctx, "SELECT current_setting('server_version_num')::int").Scan(&version); err != nil {
+			return err
+		}
+		if err := checkServerVersion(version); err != nil {
+			return err
+		}
+
+		var source string
+		err := tx.QueryRowContext(ctx, functionSource, NotifyFunction+"()").Scan(&source)
+		if err == nil && source == notifyFunctionBody {
+			return nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, createFunction())
+		return err
+	})
+}
+
+// checkServerVersion refuses servers that lack CREATE OR REPLACE TRIGGER, which
+// would otherwise show as a syntax error in Attach. version is
+// server_version_num, e.g. 150004 for 15.4.
+func checkServerVersion(version int) error {
+	if version < minServerVersion {
+		return fmt.Errorf("pg-events needs PostgreSQL %d or newer, this server is %d.%d",
+			minServerVersion/10000, version/10000, version%10000)
+	}
+	return nil
+}
+
+// minServerVersion is PostgreSQL 14, as server_version_num.
+const minServerVersion = 140000
+
+// dropUnusedLegacyFunction removes the function of v0.6.2 and older once no
+// trigger calls it.
+//
+// The triggers move to NotifyFunction one by one as their tables are attached
+// again, so on the first start of a new version the old function is still in
+// use and stays; a later start finds it unused. An application of an older
+// version that starts after that simply installs it again. A trigger the
+// application created itself with the old name keeps the function alive for
+// as long as it exists.
+func dropUnusedLegacyFunction(ctx context.Context, db *sql.DB) error {
+	return inSetupTransaction(ctx, db, func(tx *sql.Tx) error {
+		var signature string
+		err := tx.QueryRowContext(ctx, unusedLegacyFunction, legacyNotifyFunction+"()").Scan(&signature)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// signature is how Postgres itself writes the function's name
+		_, err = tx.ExecContext(ctx, "DROP FUNCTION "+signature)
+		return err
+	})
+}
+
+// inSetupTransaction runs work in one transaction while holding a
 // transaction-scoped advisory lock, so applications starting at the same time
 // do not install the function or triggers concurrently. The lock is released
 // with the transaction, whatever happens.
-func setup(ctx context.Context, db *sql.DB, statements ...string) error {
+func inSetupTransaction(ctx context.Context, db *sql.DB, work func(*sql.Tx) error) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -199,21 +447,30 @@ func setup(ctx context.Context, db *sql.DB, statements ...string) error {
 		_ = tx.Rollback()
 		return err
 	}
-	for _, statement := range statements {
-		if _, err := tx.ExecContext(ctx, statement); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
+	if err := work(tx); err != nil {
+		_ = tx.Rollback()
+		return err
 	}
 	return tx.Commit()
 }
 
+// OnEvent registers a callback for events. Callbacks run one after the other
+// on the goroutine that receives, in the order Postgres delivers: the order in
+// which the transactions committed. A callback that blocks holds up all later
+// events, the check of the connection and Close; hand long work to a goroutine
+// of your own.
+//
+// Events that arrive before a callback is registered are not kept. Register
+// first and read the tables after that, or a change in between is missed.
 func (l *Listener) OnEvent(cb OnEvent) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.eventCallbacks = append(l.eventCallbacks, cb)
 }
 
+// OnReconnect registers a callback for the moment after a reconnect. Whoever
+// keeps a copy of the data has to read it again then. Events that arrive on
+// the new connection are delivered after the callback has returned.
 func (l *Listener) OnReconnect(cb OnReconnect) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -226,7 +483,9 @@ func (l *Listener) connect(ctx context.Context) (*pgx.Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to postgres: %w", err)
 	}
-	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{channel}.Sanitize()); err != nil {
+	listenCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	if _, err := conn.Exec(listenCtx, "LISTEN "+pgx.Identifier{channel}.Sanitize()); err != nil {
 		_ = conn.Close(ctx)
 		return nil, fmt.Errorf("failed to listen to postgres events: %w", err)
 	}
