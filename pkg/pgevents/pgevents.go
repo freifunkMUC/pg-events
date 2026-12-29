@@ -45,9 +45,6 @@ var (
 // lockNotAvailable is the SQLSTATE of a lock_timeout that ran out.
 const lockNotAvailable = "55P03"
 
-// notifyFunction is the trigger function every trigger of this package calls.
-const notifyFunction = "pgevents_notify_event"
-
 type Listener struct {
 	closeOnce sync.Once
 	closeErr  error
@@ -107,9 +104,14 @@ func OpenListener(ctx context.Context, connectionString string) (*Listener, erro
 		return nil, fmt.Errorf("failed to open sql connection: %w", err)
 	}
 
-	if err := setup(ctx, db, procedure()); err != nil {
+	if err := installFunction(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("failed to create postgres notify function: %w", err)
+	}
+	if err := dropUnusedLegacyFunction(ctx, db); err != nil {
+		// Nothing depends on this: it is tidying up, and the next start
+		// tries again.
+		logrus.Debugf("pgevents left the notify function of older versions in place: %v", err)
 	}
 
 	// The listener's own context, which Close cancels. It is deliberately not
@@ -207,7 +209,7 @@ func (l *Listener) attachOnce(ctx context.Context, table string, actions []Actio
 		// alone takes no lock on the table at all.
 		var installed int
 		err := tx.QueryRowContext(ctx, triggerIsInstalled,
-			identifier(table), rawTriggerName(table), notifyFunction+"()",
+			identifier(table), rawTriggerName(table), NotifyFunction+"()",
 			triggerType(actions), storedArguments(triggerArguments(withRow)),
 		).Scan(&installed)
 		if err != nil {
@@ -251,15 +253,46 @@ func normalizeActions(actions []Action) ([]Action, error) {
 	return ordered, nil
 }
 
-// setup runs DDL statements in a setup transaction.
-func setup(ctx context.Context, db *sql.DB, statements ...string) error {
+// installFunction creates the notify function unless it is there already.
+// Leaving an unchanged function alone means a role that does not own it can
+// still start, and the start changes nothing in the catalog.
+func installFunction(ctx context.Context, db *sql.DB) error {
 	return inSetupTransaction(ctx, db, func(tx *sql.Tx) error {
-		for _, statement := range statements {
-			if _, err := tx.ExecContext(ctx, statement); err != nil {
-				return err
-			}
+		var source string
+		err := tx.QueryRowContext(ctx, functionSource, NotifyFunction+"()").Scan(&source)
+		if err == nil && source == notifyFunctionBody {
+			return nil
 		}
-		return nil
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, createFunction())
+		return err
+	})
+}
+
+// dropUnusedLegacyFunction removes the function of v0.6.2 and older once no
+// trigger calls it.
+//
+// The triggers move to NotifyFunction one by one as their tables are attached
+// again, so on the first start of a new version the old function is still in
+// use and stays; a later start finds it unused. An application of an older
+// version that starts after that simply installs it again. A trigger the
+// application created itself with the old name keeps the function alive for
+// as long as it exists.
+func dropUnusedLegacyFunction(ctx context.Context, db *sql.DB) error {
+	return inSetupTransaction(ctx, db, func(tx *sql.Tx) error {
+		var signature string
+		err := tx.QueryRowContext(ctx, unusedLegacyFunction, legacyNotifyFunction+"()").Scan(&signature)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// signature is how Postgres itself writes the function's name
+		_, err = tx.ExecContext(ctx, "DROP FUNCTION "+signature)
+		return err
 	})
 }
 

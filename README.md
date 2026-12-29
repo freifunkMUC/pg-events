@@ -114,6 +114,30 @@ lock, so several instances starting at the same time do not fail on each other's
 changes. Applications using an older pg-events version do not take that lock; during
 a rolling upgrade from one, a start can still fail once and succeed on retry.
 
+### Different versions side by side
+
+During a rolling upgrade, and after a rollback, applications built with different
+versions of pg-events share the database. Each version installs and calls a notify
+function of its own (`pgevents_notify_event_v2` for this one), so an older
+application that starts later cannot change what the triggers of a newer one send.
+
+A table still has one trigger, `<table>_events`, whichever version attached it
+last: no change is reported twice, and replacing the trigger loses none. An older
+application that attaches a table points that trigger back to its own function and
+to what it asked for - with the row, if that is how it attaches - until a newer
+one attaches the table again.
+
+The function of v0.6.2 and older, `pgevents_notify_event`, is dropped by
+`OpenListener` once no trigger calls it and the role owns it; in practice at the
+second start after the upgrade. An older application that starts later installs
+it again. If such a start falls between an older application's `OpenListener` and
+its `Attach`, that `Attach` fails once.
+
+If you install triggers of your own that call the function, use the constant
+`pgevents.NotifyFunction` for its name. A trigger that still names
+`pgevents_notify_event` keeps working on a database that has that function, and
+keeps it from being dropped, but a new database no longer gets it.
+
 Calling `OnEvent`, `OnReconnect` and `Close` concurrently with event delivery is
 safe, and `Close` may be called more than once. Do not call `Close` from inside a
 callback: it waits for running callbacks to return.

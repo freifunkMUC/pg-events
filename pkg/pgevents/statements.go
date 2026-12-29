@@ -29,9 +29,37 @@ const notifyPayloadLimit = 7999
 // without the row in them.
 const withoutRowArgument = "norow"
 
-func procedure() string {
-	return fmt.Sprintf(`
-		CREATE OR REPLACE FUNCTION %s() RETURNS TRIGGER AS $$
+// NotifyFunction is the trigger function every trigger of this package calls.
+// It is exported for applications that install triggers of their own next to
+// the ones Attach installs - one that fires only for some columns, say - and
+// want their events to arrive through the same listener:
+//
+//	CREATE TRIGGER ... FOR EACH ROW EXECUTE FUNCTION pgevents_notify_event_v2('norow')
+//
+// Use the constant rather than the name: the name changes whenever what the
+// function does changes, see notifyFunctionVersion.
+const NotifyFunction = "pgevents_notify_event_v2"
+
+// notifyFunctionVersion is the number at the end of NotifyFunction.
+//
+// Applications built with different versions of this package share a
+// database during a rolling upgrade, and after a rollback. Each of them
+// installs the function when it starts, so with a single name the one that
+// started last decided what every trigger in the database does: one built
+// before "norow" existed made the triggers of the others send whole rows
+// again. With the version in the name, each version installs and calls its
+// own function and leaves the others alone.
+//
+// So: whenever notifyFunctionBody changes, count this up, and the name with
+// it. A test holds the two together.
+const notifyFunctionVersion = 2
+
+// legacyNotifyFunction is the name the function had up to v0.6.2.
+const legacyNotifyFunction = "pgevents_notify_event"
+
+// notifyFunctionBody is the source of the function, exactly as Postgres keeps
+// it in pg_proc.prosrc, which is what installFunction compares it with.
+var notifyFunctionBody = fmt.Sprintf(`
 
 		DECLARE
 				data json;
@@ -83,9 +111,25 @@ func procedure() string {
 				RETURN NULL;
 		END;
 
-		$$ LANGUAGE plpgsql;
-	`, notifyFunction, withoutRowArgument, notifyPayloadLimit)
+	`, withoutRowArgument, notifyPayloadLimit)
+
+func createFunction() string {
+	return fmt.Sprintf("CREATE OR REPLACE FUNCTION %s() RETURNS TRIGGER AS $pgevents$%s$pgevents$ LANGUAGE plpgsql",
+		NotifyFunction, notifyFunctionBody)
 }
+
+// functionSource reads the source of the function with the given signature,
+// found the way a CREATE TRIGGER statement would find it.
+const functionSource = `SELECT p.prosrc FROM pg_proc p WHERE p.oid = to_regprocedure($1)`
+
+// unusedLegacyFunction finds the function of v0.6.2 and older once no trigger
+// calls it any more, if the current role may drop it. The result is its
+// signature, written so that it can be put into a statement.
+const unusedLegacyFunction = `
+	SELECT p.oid::regprocedure::text FROM pg_proc p
+	WHERE p.oid = to_regprocedure($1)
+	  AND pg_has_role(p.proowner, 'USAGE')
+	  AND NOT EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgfoid = p.oid)`
 
 // createTrigger installs the trigger that reports the given actions on table,
 // or replaces the one that is there. CREATE OR REPLACE asks for a lock that
@@ -101,7 +145,7 @@ func createTrigger(table string, actions []Action, withRow bool) string {
 	}
 	return fmt.Sprintf(
 		"CREATE OR REPLACE TRIGGER %s AFTER %s ON %s FOR EACH ROW EXECUTE FUNCTION %s(%s)",
-		triggerName(table), strings.Join(events, " OR "), identifier(table), notifyFunction, strings.Join(arguments, ", "),
+		triggerName(table), strings.Join(events, " OR "), identifier(table), NotifyFunction, strings.Join(arguments, ", "),
 	)
 }
 

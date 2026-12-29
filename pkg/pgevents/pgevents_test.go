@@ -2,6 +2,7 @@ package pgevents
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"fmt"
 	"os"
@@ -639,4 +640,133 @@ func triggerCount(t *testing.T, url string, table string) int {
 		t.Fatal(err)
 	}
 	return count
+}
+
+// What OpenListener of v0.5.0 runs: the function under the name it had up to
+// v0.6.2, with a body that does not know about "norow".
+const functionOfV050 = `
+	CREATE OR REPLACE FUNCTION pgevents_notify_event() RETURNS TRIGGER AS $$
+	DECLARE
+		data json;
+	BEGIN
+		IF (TG_OP = 'DELETE') THEN data = row_to_json(OLD); ELSE data = row_to_json(NEW); END IF;
+		PERFORM pg_notify('pgevents_event',
+			json_build_object('table', TG_TABLE_NAME, 'action', TG_OP, 'data', data::text)::text);
+		RETURN NULL;
+	END;
+	$$ LANGUAGE plpgsql`
+
+func functionExists(t *testing.T, url string, name string) bool {
+	t.Helper()
+	db, err := sql.Open("pgx", url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var exists bool
+	if err := db.QueryRow("SELECT to_regprocedure($1) IS NOT NULL", name+"()").Scan(&exists); err != nil {
+		t.Fatal(err)
+	}
+	return exists
+}
+
+// Applications built with different versions of this package run against one
+// database during a rolling upgrade and after a rollback. Each installs the
+// notify function when it starts, and while all of them used one name, an
+// older one that started last replaced what the triggers of the others do:
+// tables attached without the row had their rows broadcast again.
+func TestOlderVersionDoesNotChangeWhatATriggerSends(t *testing.T) {
+	url := testDatabase(t)
+	table := uniqueTable(t, url)
+	l := openListener(t, url)
+	if err := l.AttachWithoutRow(context.Background(), table, Insert); err != nil {
+		t.Fatal(err)
+	}
+	events, _ := collect(l)
+
+	exec(t, url, functionOfV050) // an application with v0.5.0 starts
+	t.Cleanup(func() { exec(t, url, "DROP FUNCTION IF EXISTS pgevents_notify_event() CASCADE") })
+
+	exec(t, url, fmt.Sprintf("INSERT INTO %s (name) VALUES ('must-not-travel')", table))
+	waitFor(t, "the event", func() bool { return len(events()) == 1 })
+	if event := events()[0]; !event.Truncated || event.Data != "" {
+		t.Errorf("event = %+v, want one without the row", event)
+	}
+}
+
+// A table attached by v0.6.2 or older has a trigger that calls the function
+// under its old name. Attaching it with this version moves that trigger: the
+// table must not end up with two, which would report every change twice.
+func TestTriggerOfAnOlderVersionIsMoved(t *testing.T) {
+	url := testDatabase(t)
+	table := uniqueTable(t, url)
+	exec(t, url, functionOfV050, fmt.Sprintf(
+		"CREATE TRIGGER %s_events AFTER INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE PROCEDURE pgevents_notify_event()",
+		table, table))
+	t.Cleanup(func() { exec(t, url, "DROP FUNCTION IF EXISTS pgevents_notify_event() CASCADE") })
+
+	l := openListener(t, url)
+	if !functionExists(t, url, legacyNotifyFunction) {
+		t.Fatal("the function of the older version was dropped while a trigger still called it")
+	}
+	if err := l.AttachWithoutRow(context.Background(), table, Insert, Update, Delete); err != nil {
+		t.Fatal(err)
+	}
+	if got := triggerCount(t, url, table); got != 1 {
+		t.Fatalf("%d triggers on the table, want 1", got)
+	}
+
+	events, _ := collect(l)
+	exec(t, url, fmt.Sprintf("INSERT INTO %s (name) VALUES ('a')", table))
+	waitFor(t, "the event", func() bool { return len(events()) >= 1 })
+	time.Sleep(300 * time.Millisecond) // a second trigger would have reported by now
+	if got := events(); len(got) != 1 || !got[0].Truncated {
+		t.Errorf("events = %d, first = %+v, want exactly one without the row", len(got), got[0])
+	}
+
+	// Nothing calls the old function any more, so the next start removes it.
+	_ = openListener(t, url)
+	if functionExists(t, url, legacyNotifyFunction) {
+		t.Error("the unused function of the older version is still there after another start")
+	}
+}
+
+// The body of the notify function and the version in its name belong
+// together. If this fails because the body was changed: count
+// notifyFunctionVersion and NotifyFunction up, then put the new sum here.
+func TestNotifyFunctionVersionFollowsItsBody(t *testing.T) {
+	const version, sum = 2, "bd108370a3c6ad47"
+	got := fmt.Sprintf("%x", sha256.Sum256([]byte(notifyFunctionBody)))[:16]
+	if notifyFunctionVersion != version || got != sum {
+		t.Errorf("notify function: version %d with body %s, this test knows version %d with body %s",
+			notifyFunctionVersion, got, version, sum)
+	}
+	if want := fmt.Sprintf("%s_v%d", legacyNotifyFunction, notifyFunctionVersion); NotifyFunction != want {
+		t.Errorf("NotifyFunction = %q, want %q", NotifyFunction, want)
+	}
+}
+
+// A role that does not own the notify function can still open a listener:
+// the function is only written when it is missing or differs.
+func TestOpenListenerLeavesAnUnchangedFunctionAlone(t *testing.T) {
+	url := testDatabase(t)
+	_ = openListener(t, url)
+
+	db, err := sql.Open("pgx", url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var before, after string
+	const version = "SELECT xmin::text FROM pg_proc WHERE oid = to_regprocedure($1)"
+	if err := db.QueryRow(version, NotifyFunction+"()").Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	_ = openListener(t, url)
+	if err := db.QueryRow(version, NotifyFunction+"()").Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if before != after {
+		t.Error("the second OpenListener wrote the function again")
+	}
 }
