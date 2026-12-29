@@ -66,8 +66,24 @@ var notifyFunctionBody = fmt.Sprintf(`
 
 		DECLARE
 				notification text;
+				attached_table text = TG_TABLE_NAME;
+				attached_schema text = TG_TABLE_SCHEMA;
+				partition text;
 
 		BEGIN
+
+				-- Attach passes the table it was called for as the second and third
+				-- argument. A trigger on a partitioned table fires with the name of
+				-- the partition the row is in, which is not a name the application
+				-- ever attached: report the attached table, and the partition next
+				-- to it. A table that merely was renamed since is no partition.
+				IF (TG_NARGS > 2 AND (TG_ARGV[1] <> TG_TABLE_NAME OR TG_ARGV[2] <> TG_TABLE_SCHEMA)) THEN
+						IF (SELECT relispartition FROM pg_catalog.pg_class WHERE oid = TG_RELID) THEN
+								attached_table = TG_ARGV[1];
+								attached_schema = TG_ARGV[2];
+								partition = TG_TABLE_NAME;
+						END IF;
+				END IF;
 
 				-- The first trigger argument says whether the row travels: none or
 				-- 'row' sends it, 'norow' does not. Anything else is taken as
@@ -80,12 +96,16 @@ var notifyFunctionBody = fmt.Sprintf(`
 						-- The row is a JSON string inside the JSON of the notification.
 						IF (TG_OP = 'DELETE') THEN
 								notification = json_build_object(
-																	'table', TG_TABLE_NAME,
+																	'table', attached_table,
+																	'schema', attached_schema,
+																	'partition', partition,
 																	'action', TG_OP,
 																	'data', row_to_json(OLD)::text)::text;
 						ELSE
 								notification = json_build_object(
-																	'table', TG_TABLE_NAME,
+																	'table', attached_table,
+																	'schema', attached_schema,
+																	'partition', partition,
 																	'action', TG_OP,
 																	'data', row_to_json(NEW)::text)::text;
 						END IF;
@@ -97,7 +117,9 @@ var notifyFunctionBody = fmt.Sprintf(`
 				-- this way the write itself still succeeds.
 				IF notification IS NULL OR octet_length(notification) > %d THEN
 						notification = json_build_object(
-															'table', TG_TABLE_NAME,
+															'table', attached_table,
+															'schema', attached_schema,
+															'partition', partition,
 															'action', TG_OP,
 															'data', '',
 															'truncated', true)::text;
@@ -132,28 +154,35 @@ const unusedLegacyFunction = `
 // createTrigger installs the trigger that reports the given actions on table,
 // or replaces the one that is there. CREATE OR REPLACE asks for a lock that
 // lets other sessions keep reading the table; DROP TRIGGER would shut them out.
-func createTrigger(table string, actions []Action, withRow bool) string {
+func createTrigger(table string, actions []Action, arguments []string) string {
 	events := make([]string, len(actions))
 	for i, action := range actions {
 		events[i] = string(action)
 	}
-	arguments := make([]string, 0, 1)
-	for _, argument := range triggerArguments(withRow) {
-		arguments = append(arguments, literal(argument))
+	literals := make([]string, len(arguments))
+	for i, argument := range arguments {
+		literals[i] = literal(argument)
 	}
 	return fmt.Sprintf(
 		"CREATE OR REPLACE TRIGGER %s AFTER %s ON %s FOR EACH ROW EXECUTE FUNCTION %s(%s)",
-		triggerName(table), strings.Join(events, " OR "), identifier(table), NotifyFunction, strings.Join(arguments, ", "),
+		triggerName(table), strings.Join(events, " OR "), identifier(table), NotifyFunction, strings.Join(literals, ", "),
 	)
 }
 
-// triggerArguments are the arguments the trigger hands to the notify function.
-func triggerArguments(withRow bool) []string {
+// triggerArguments are the arguments the trigger hands to the notify function:
+// whether the row travels, and the name and schema of the table the trigger is
+// attached to, as the catalog has them.
+func triggerArguments(withRow bool, name string, schema string) []string {
 	if withRow {
-		return nil
+		return []string{withRowArgument, name, schema}
 	}
-	return []string{withoutRowArgument}
+	return []string{withoutRowArgument, name, schema}
 }
+
+// attachedTable reads name and schema of a table given as an identifier.
+const attachedTable = `
+	SELECT c.relname, n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+	WHERE c.oid = to_regclass($1)`
 
 // storedArguments is how Postgres keeps those arguments in pg_trigger.tgargs:
 // one after the other, each followed by a zero byte.

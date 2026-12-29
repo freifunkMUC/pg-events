@@ -71,9 +71,19 @@ type Listener struct {
 }
 
 type TableEvent struct {
-	Table  string `json:"table"`
-	Action string `json:"action"`
-	Data   string `json:"data"`
+	// Table is the table that was attached. For a partitioned table that is
+	// the table itself, whichever partition the row is in.
+	Table string `json:"table"`
+	// Schema is the schema of that table. It is empty in events from triggers
+	// that an application built with v0.6.2 or older installed.
+	Schema string `json:"schema"`
+	// Partition is the partition the row is in, if the attached table is a
+	// partitioned one, and empty otherwise. A row that moves from one
+	// partition to another is reported as a DELETE in the first and an
+	// INSERT in the second.
+	Partition string `json:"partition"`
+	Action    string `json:"action"`
+	Data      string `json:"data"`
 	// Truncated is set when the event carries no row: it did not fit into a
 	// NOTIFY payload (8000 bytes), or the trigger was installed with
 	// AttachWithoutRow. Data is empty then; read the row from the table if
@@ -219,12 +229,23 @@ func (l *Listener) attach(ctx context.Context, table string, actions []Action, w
 
 func (l *Listener) attachOnce(ctx context.Context, table string, actions []Action, withRow bool) error {
 	return inSetupTransaction(ctx, l.db, func(tx *sql.Tx) error {
+		// The name the catalog has for the table goes into the trigger, see
+		// the notify function. A table that is not there is left to CREATE
+		// TRIGGER to complain about.
+		_, name := splitQualified(table)
+		name, schema := identifierName(name), ""
+		err := tx.QueryRowContext(ctx, attachedTable, identifier(table)).Scan(&name, &schema)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		arguments := triggerArguments(withRow, name, schema)
+
 		// Nearly every start finds the trigger of the start before. Leaving it
 		// alone takes no lock on the table at all.
 		var installed int
-		err := tx.QueryRowContext(ctx, triggerIsInstalled,
+		err = tx.QueryRowContext(ctx, triggerIsInstalled,
 			identifier(table), rawTriggerName(table), NotifyFunction+"()",
-			triggerType(actions), storedArguments(triggerArguments(withRow)),
+			triggerType(actions), storedArguments(arguments),
 		).Scan(&installed)
 		if err != nil {
 			return err
@@ -239,7 +260,7 @@ func (l *Listener) attachOnce(ctx context.Context, table string, actions []Actio
 		if _, err := tx.ExecContext(ctx, timeout); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, createTrigger(table, actions, withRow))
+		_, err = tx.ExecContext(ctx, createTrigger(table, actions, arguments))
 		return err
 	})
 }

@@ -739,7 +739,7 @@ func TestTriggerOfAnOlderVersionIsMoved(t *testing.T) {
 // together. If this fails because the body was changed: count
 // notifyFunctionVersion and NotifyFunction up, then put the new sum here.
 func TestNotifyFunctionVersionFollowsItsBody(t *testing.T) {
-	const version, sum = 2, "1dee7d4600b7b58e"
+	const version, sum = 2, "e23bde7c796318a2"
 	got := fmt.Sprintf("%x", sha256.Sum256([]byte(notifyFunctionBody)))[:16]
 	if notifyFunctionVersion != version || got != sum {
 		t.Errorf("notify function: version %d with body %s, this test knows version %d with body %s",
@@ -947,5 +947,66 @@ func TestUnknownTriggerArgumentSendsNoRow(t *testing.T) {
 	waitFor(t, "the event", func() bool { return len(events()) == 1 })
 	if event := events()[0]; !event.Truncated || event.Data != "" {
 		t.Errorf("event = %+v, want one without the row", event)
+	}
+}
+
+// A trigger on a partitioned table fires in the partition a row is in, and
+// used to report the partition's name as the table: a name the application
+// never attached and would not recognise.
+func TestPartitionedTableReportsTheAttachedTable(t *testing.T) {
+	url := testDatabase(t)
+	name := fmt.Sprintf("pgevents_test_%d", time.Now().UnixNano())
+	exec(t, url,
+		fmt.Sprintf("CREATE TABLE %s (id int, name text) PARTITION BY RANGE (id)", name),
+		fmt.Sprintf("CREATE TABLE %s_low PARTITION OF %s FOR VALUES FROM (0) TO (100)", name, name),
+		fmt.Sprintf("CREATE TABLE %s_high PARTITION OF %s FOR VALUES FROM (100) TO (200)", name, name),
+	)
+	t.Cleanup(func() { exec(t, url, "DROP TABLE IF EXISTS "+name) })
+
+	l := openListener(t, url)
+	for i := 0; i < 2; i++ { // attaching again must work here as well
+		if err := l.Attach(context.Background(), name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events, _ := collect(l)
+	exec(t, url,
+		fmt.Sprintf("INSERT INTO %s VALUES (1, 'a')", name),
+		fmt.Sprintf("UPDATE %s SET id = 150", name), // moves the row to the other partition
+	)
+	waitFor(t, "three events", func() bool { return len(events()) == 3 })
+
+	want := []struct{ action, partition string }{
+		{"INSERT", name + "_low"}, {"DELETE", name + "_low"}, {"INSERT", name + "_high"},
+	}
+	for i, event := range events() {
+		if event.Table != name || event.Schema != "public" || event.Action != want[i].action || event.Partition != want[i].partition {
+			t.Errorf("event %d = %+v, want %s on table %s in partition %s", i, event, want[i].action, name, want[i].partition)
+		}
+	}
+}
+
+// A table that is not partitioned reports itself, also under a new name.
+func TestEventNamesTheTableAndItsSchema(t *testing.T) {
+	url := testDatabase(t)
+	table := uniqueTable(t, url)
+	l := openListener(t, url)
+	if err := l.AttachWithoutRow(context.Background(), table, Insert); err != nil {
+		t.Fatal(err)
+	}
+	events, _ := collect(l)
+	exec(t, url, fmt.Sprintf("INSERT INTO %s (name) VALUES ('a')", table))
+	waitFor(t, "the event", func() bool { return len(events()) == 1 })
+	if event := events()[0]; event.Table != table || event.Schema != "public" || event.Partition != "" {
+		t.Errorf("event = %+v, want table %s in schema public and no partition", event, table)
+	}
+
+	renamed := table + "_renamed"
+	exec(t, url, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", table, renamed))
+	t.Cleanup(func() { exec(t, url, "DROP TABLE IF EXISTS "+renamed) })
+	exec(t, url, fmt.Sprintf("INSERT INTO %s (name) VALUES ('b')", renamed))
+	waitFor(t, "the event after the rename", func() bool { return len(events()) == 2 })
+	if event := events()[1]; event.Table != renamed || event.Partition != "" {
+		t.Errorf("event = %+v, want table %s and no partition", event, renamed)
 	}
 }

@@ -94,6 +94,11 @@ A name may name its schema: `Attach(ctx, "reporting.events")`, and each part is 
 own. A dot inside a quoted name stays part of the name, so `Attach(ctx, "\"reports.2026\"")`
 refers to one table.
 
+A partitioned table is attached as a whole. `Table` is the table you attached and
+`Partition` the partition the row is in; a row that moves to another partition is
+reported as a `DELETE` in the first and an `INSERT` in the second. `Schema` is the
+schema of the attached table.
+
 ## Connections
 
 The listener keeps one connection of its own for `LISTEN`, because a connection
