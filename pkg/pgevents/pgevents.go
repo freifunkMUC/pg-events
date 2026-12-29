@@ -50,6 +50,14 @@ var (
 // lockNotAvailable is the SQLSTATE of a lock_timeout that ran out.
 const lockNotAvailable = "55P03"
 
+// Listener receives the notifications of the triggers that Attach installs
+// and hands them to the callbacks. It holds one connection that listens and a
+// second one, opened when needed, that installs the function and the triggers.
+//
+// The connection that listens needs a session of its own on the server. A
+// pooler in transaction mode, such as PgBouncer with pool_mode=transaction,
+// accepts the LISTEN and then delivers nothing, without any error: point the
+// connection string at the server itself or at a pool in session mode.
 type Listener struct {
 	closeOnce sync.Once
 	closeErr  error
@@ -70,6 +78,13 @@ type Listener struct {
 	reconnectCallbacks []OnReconnect
 }
 
+// TableEvent says that a table changed.
+//
+// Treat it as a hint, not as data. Postgres lets every role that may connect
+// to the database send a notification with any content on the channel, and
+// table privileges play no part in that. An application that acts on Table,
+// Action or Data as they arrive acts on what anybody may have sent. Take the
+// event as the reason to look, and read what matters from the table.
 type TableEvent struct {
 	// Table is the table that was attached. For a partitioned table that is
 	// the table itself, whichever partition the row is in.
@@ -100,8 +115,13 @@ const (
 	Delete Action = "DELETE"
 )
 
+// OnEvent is called for every notification on the channel: for all attached
+// tables, also those attached by other applications in the same database.
+// All callbacks get the same *TableEvent; do not change it.
 type OnEvent func(*TableEvent)
 
+// OnReconnect is called after the listener replaced a broken connection and
+// listens again. Notifications sent in between are gone.
 type OnReconnect func()
 
 // OpenListener connects, installs the notify function and starts listening.
@@ -164,6 +184,14 @@ func OpenListener(ctx context.Context, connectionString string) (*Listener, erro
 }
 
 // Attach installs a trigger on table that reports inserts, updates and deletes.
+// TRUNCATE is not reported, nor are writes made while triggers are switched
+// off (session_replication_role = replica, as some restores and logical
+// replication do).
+//
+// The role needs the TRIGGER privilege on the table. A table that already has
+// the trigger is left alone. Installing or changing it waits for transactions
+// that wrote to the table and are still open, in short attempts, until the
+// context ends; give the context a deadline.
 func (l *Listener) Attach(ctx context.Context, table string) error {
 	return l.AttachActions(ctx, table, Insert, Update, Delete)
 }
@@ -293,6 +321,14 @@ func normalizeActions(actions []Action) ([]Action, error) {
 // still start, and the start changes nothing in the catalog.
 func installFunction(ctx context.Context, db *sql.DB) error {
 	return inSetupTransaction(ctx, db, func(tx *sql.Tx) error {
+		var version int
+		if err := tx.QueryRowContext(ctx, "SELECT current_setting('server_version_num')::int").Scan(&version); err != nil {
+			return err
+		}
+		if err := checkServerVersion(version); err != nil {
+			return err
+		}
+
 		var source string
 		err := tx.QueryRowContext(ctx, functionSource, NotifyFunction+"()").Scan(&source)
 		if err == nil && source == notifyFunctionBody {
@@ -305,6 +341,20 @@ func installFunction(ctx context.Context, db *sql.DB) error {
 		return err
 	})
 }
+
+// checkServerVersion refuses servers that lack CREATE OR REPLACE TRIGGER, which
+// would otherwise show as a syntax error in Attach. version is
+// server_version_num, e.g. 150004 for 15.4.
+func checkServerVersion(version int) error {
+	if version < minServerVersion {
+		return fmt.Errorf("pg-events needs PostgreSQL %d or newer, this server is %d.%d",
+			minServerVersion/10000, version/10000, version%10000)
+	}
+	return nil
+}
+
+// minServerVersion is PostgreSQL 14, as server_version_num.
+const minServerVersion = 140000
 
 // dropUnusedLegacyFunction removes the function of v0.6.2 and older once no
 // trigger calls it.
@@ -351,12 +401,23 @@ func inSetupTransaction(ctx context.Context, db *sql.DB, work func(*sql.Tx) erro
 	return tx.Commit()
 }
 
+// OnEvent registers a callback for events. Callbacks run one after the other
+// on the goroutine that receives, in the order Postgres delivers: the order in
+// which the transactions committed. A callback that blocks holds up all later
+// events, the check of the connection and Close; hand long work to a goroutine
+// of your own.
+//
+// Events that arrive before a callback is registered are not kept. Register
+// first and read the tables after that, or a change in between is missed.
 func (l *Listener) OnEvent(cb OnEvent) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.eventCallbacks = append(l.eventCallbacks, cb)
 }
 
+// OnReconnect registers a callback for the moment after a reconnect. Whoever
+// keeps a copy of the data has to read it again then. Events that arrive on
+// the new connection are delivered after the callback has returned.
 func (l *Listener) OnReconnect(cb OnReconnect) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

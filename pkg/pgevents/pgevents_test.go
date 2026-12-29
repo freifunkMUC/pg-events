@@ -1010,3 +1010,14 @@ func TestEventNamesTheTableAndItsSchema(t *testing.T) {
 		t.Errorf("event = %+v, want table %s and no partition", event, renamed)
 	}
 }
+
+func TestCheckServerVersion(t *testing.T) {
+	for version, ok := range map[int]bool{130014: false, 140000: true, 150004: true, 190000: true} {
+		if err := checkServerVersion(version); (err == nil) != ok {
+			t.Errorf("checkServerVersion(%d) = %v, want ok=%v", version, err, ok)
+		}
+	}
+	if err := checkServerVersion(130014); err == nil || !strings.Contains(err.Error(), "this server is 13.14") {
+		t.Errorf("checkServerVersion(130014) = %v, want it to name the server's version", err)
+	}
+}

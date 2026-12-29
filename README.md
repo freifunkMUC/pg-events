@@ -23,17 +23,48 @@ func main() {
 	}
 	defer listener.Close()
 
+	// attach 1 or more callback(s), before anything else: events that
+	// arrive earlier are not kept
+	listener.OnEvent(func(event *pgevents.TableEvent) {
+		fmt.Printf("received event: %v\n", event)
+	})
+
 	// attach the listener to 1 or more table(s)
 	if err := listener.Attach(context.Background(), "my_table"); err != nil {
 		log.Fatal(err)
 	}
-
-	// attach 1 or more callback(s)
-	listener.OnEvent(func(event *pgevents.TableEvent) {
-		fmt.Printf("received event: %v\n", event)
-	})
 }
 ```
+
+## What you need
+
+PostgreSQL 14 or newer; the tests run against the oldest and the newest release the
+PostgreSQL project still supports, 15 and 19 today.
+
+The role in the connection string needs
+
+- `CREATE` on the first schema of its `search_path` for the first `OpenListener`
+  in a database, which installs the notify function there. Later starts find the
+  function and write nothing, so they work without that right, also as a different
+  role.
+- the `TRIGGER` privilege on every table it attaches. It does not have to own them.
+
+A **direct connection**, or a pooler in session mode. The listener's connection has
+to stay the same server session for as long as it listens. Behind a pooler in
+transaction mode (PgBouncer with `pool_mode=transaction`) `LISTEN` succeeds and no
+event ever arrives, without any error. The application may use such a pooler for
+everything else; give the listener a connection string of its own.
+
+## An event is a hint, not data
+
+Postgres lets every role that may connect to the database run `NOTIFY` on any
+channel with any payload. Whoever can connect can therefore make your callbacks
+see an event for any table, with any action and any row in `Data`, whatever
+privileges they have on the table.
+
+So take an event as the reason to look and read what matters from the table,
+rather than acting on `Data`. Attaching without the row, see below, fits that way
+of working. `Table` and `Action` are fine for deciding what to read again.
 
 ## Choosing which changes are reported
 
@@ -47,11 +78,30 @@ listener.AttachActions(ctx, "my_table", pgevents.Insert, pgevents.Delete)
 
 A table has one pg-events trigger; attaching it again replaces the previous one.
 
+Not reported at all:
+
+- `TRUNCATE`. Row triggers do not fire for it.
+- Writes made while triggers are switched off: `session_replication_role = replica`,
+  which `pg_restore --disable-triggers` and the apply side of logical replication use.
+- Events that arrive before your callback is registered. Call `OnEvent` and
+  `OnReconnect` first and read the tables after that.
+
+Postgres also merges notifications with the same payload within one transaction:
+three rows inserted into a table attached without the row arrive as one event.
+
+Whoever keeps a copy of a table should therefore read it again now and then, and
+not rely on events alone.
+
 ## Large rows
 
 Postgres rejects NOTIFY payloads of 8000 bytes or more. Instead of letting that
 error abort your write, pg-events then sends the event without the row: `Data` is
 empty and `Truncated` is `true`. Read the row from the table if you need it.
+
+`Data` is what `row_to_json` makes of the row. A few forms need care when decoding:
+`timestamp` without time zone has no offset and `infinity` is a word, neither fits
+a Go `time.Time`; `numeric` `NaN` and infinite floats are strings; `bytea` is
+`"\\x..."` in hex; a `bigint` decoded into `interface{}` loses digits.
 
 ## What the notifications expose
 
@@ -115,12 +165,43 @@ the connection string, or after 30 seconds if it sets none, and the next one fol
 `OpenListener` connects before it returns, so a database that cannot be reached is
 an error you get there and not a line in the log every few seconds.
 
+## What a trigger costs a write
+
+The trigger runs inside the statement that writes. Per row it takes a few
+microseconds, plus the conversion of the row to JSON when the row is sent.
+
+It can make the writing transaction fail in one case. Notifications wait in a queue
+on the server (8 GB by default) until every session that listens has taken them. A
+session that listens and then sits in a transaction, or a client that stopped
+reading, holds the queue; when it is full, every commit that notifies fails with
+`too many notifications in the NOTIFY queue`. The error comes up at commit, where
+the trigger cannot catch it, and skipping the notification instead would lose
+events without anybody noticing. Watch `pg_notification_queue_usage()`, and keep
+callbacks short: a callback that blocks stops the listener from reading.
+
+Attaching a table that already has its trigger takes no lock. Installing or
+changing a trigger waits for open transactions that wrote to the table. It does so
+in attempts of two seconds with a pause between them, so that other writers are not
+held up behind it, until the context you pass ends.
+
+## Removing it again
+
+pg-events leaves its triggers and its function in the database. To remove them:
+
+```sql
+DROP TRIGGER my_table_events ON my_table;   -- for every attached table
+DROP FUNCTION pgevents_notify_event_v2();
+DROP FUNCTION IF EXISTS pgevents_notify_event();  -- from v0.6.2 and older
+```
+
 ## Running several applications against one database
 
 `OpenListener` and `Attach` install their function and trigger under an advisory
 lock, so several instances starting at the same time do not fail on each other's
-changes. Applications using an older pg-events version do not take that lock; during
-a rolling upgrade from one, a start can still fail once and succeed on retry.
+changes. Applications using a pg-events version older than v0.5.0 do not take that
+lock; during a rolling upgrade from one, a start can still fail once and succeed on
+retry. Neither does a trigger you install with SQL of your own: run it in one
+transaction and expect that two instances starting together can collide.
 
 ### Different versions side by side
 
