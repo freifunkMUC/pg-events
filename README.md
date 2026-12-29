@@ -104,6 +104,9 @@ notifications sent while there was no connection are gone, so whatever keeps a c
 of the data has to read it again. A connection nothing arrives on is checked once a
 minute, so one that went away silently is noticed rather than waited on forever.
 
+An attempt to connect that gets no answer is given up after `connect_timeout` from
+the connection string, or after 30 seconds if it sets none, and the next one follows.
+
 `OpenListener` connects before it returns, so a database that cannot be reached is
 an error you get there and not a line in the log every few seconds.
 

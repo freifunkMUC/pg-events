@@ -12,7 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	_ "github.com/jackc/pgx/v5/stdlib" // the database/sql driver used for the DDL
+	"github.com/jackc/pgx/v5/stdlib" // the database/sql driver used for the DDL
 	"github.com/sirupsen/logrus"
 )
 
@@ -27,6 +27,11 @@ var pingInterval = time.Minute
 // pingTimeout bounds that check: a connection that does not answer in this
 // long is treated as gone, and the listener reconnects.
 var pingTimeout = 10 * time.Second
+
+// connectTimeout bounds one attempt to connect, for each host the connection
+// string names, unless the connection string sets connect_timeout itself. It
+// also bounds the LISTEN that follows. A var so the tests can shorten it.
+var connectTimeout = 30 * time.Second
 
 // The delays between reconnection attempts, doubling from one to the next.
 var (
@@ -93,16 +98,25 @@ type OnReconnect func()
 // The context bounds that work - connecting to a database that is not there
 // fails when it runs out - and nothing after it: the listener runs until
 // Close, whatever becomes of the context.
+//
+// Every attempt to connect, now and when the listener reconnects later, ends
+// after connect_timeout from the connection string, or after 30 seconds if
+// the connection string sets none.
 func OpenListener(ctx context.Context, connectionString string) (*Listener, error) {
 	config, err := pgx.ParseConfig(connectionString)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse the connection string: %w", err)
 	}
 
-	db, err := sql.Open("pgx", connectionString)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open sql connection: %w", err)
+	// A connection attempt needs a limit of its own. Without one, an attempt
+	// that reaches something which accepts the connection and then says
+	// nothing - a frozen proxy, a server stopped in its tracks - never ends,
+	// and the listener would wait on it instead of trying again.
+	if config.ConnectTimeout == 0 {
+		config.ConnectTimeout = connectTimeout
 	}
+
+	db := stdlib.OpenDB(*config)
 
 	if err := installFunction(ctx, db); err != nil {
 		_ = db.Close()
@@ -334,7 +348,9 @@ func (l *Listener) connect(ctx context.Context) (*pgx.Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to postgres: %w", err)
 	}
-	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{channel}.Sanitize()); err != nil {
+	listenCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	if _, err := conn.Exec(listenCtx, "LISTEN "+pgx.Identifier{channel}.Sanitize()); err != nil {
 		_ = conn.Close(ctx)
 		return nil, fmt.Errorf("failed to listen to postgres events: %w", err)
 	}

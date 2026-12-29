@@ -5,12 +5,16 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // These tests need a real Postgres server, e.g. started with run-database.sh:
@@ -768,5 +772,133 @@ func TestOpenListenerLeavesAnUnchangedFunctionAlone(t *testing.T) {
 	}
 	if before != after {
 		t.Error("the second OpenListener wrote the function again")
+	}
+}
+
+// silentProxy forwards connections to the database until it is told to go
+// silent: from then on it still accepts connections and never answers them,
+// like a frozen load balancer or a server that was stopped in its tracks.
+type silentProxy struct {
+	listener net.Listener
+	upstream string
+	silent   atomic.Bool
+
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+// proxyTo starts a silentProxy in front of the database of url and returns it
+// with a connection string that goes through it.
+func proxyTo(t *testing.T, url string) (*silentProxy, string) {
+	t.Helper()
+	config, err := pgx.ParseConfig(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := net.JoinHostPort(config.Host, fmt.Sprint(config.Port))
+	if !strings.Contains(url, upstream) {
+		t.Skipf("cannot put a proxy in front of the database: %s is not in the connection string", upstream)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &silentProxy{listener: listener, upstream: upstream}
+	t.Cleanup(func() {
+		_ = listener.Close()
+		p.cut()
+	})
+	go p.serve()
+	return p, strings.Replace(url, upstream, listener.Addr().String(), 1)
+}
+
+func (p *silentProxy) serve() {
+	for {
+		client, err := p.listener.Accept()
+		if err != nil {
+			return
+		}
+		p.keep(client)
+		if p.silent.Load() {
+			continue
+		}
+		server, err := net.Dial("tcp", p.upstream)
+		if err != nil {
+			_ = client.Close()
+			continue
+		}
+		p.keep(server)
+		go func() { _, _ = io.Copy(server, client); _ = server.Close() }()
+		go func() { _, _ = io.Copy(client, server); _ = client.Close() }()
+	}
+}
+
+func (p *silentProxy) keep(conn net.Conn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.conns = append(p.conns, conn)
+}
+
+// cut closes every connection made so far.
+func (p *silentProxy) cut() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, conn := range p.conns {
+		_ = conn.Close()
+	}
+	p.conns = nil
+}
+
+// A reconnect can reach something that accepts the connection and then says
+// nothing. Such an attempt had no time limit unless the connection string set
+// connect_timeout: the listener waited on it for good, tried nothing else and
+// logged nothing more, also after the database was reachable again.
+func TestReconnectGivesUpOnASilentServer(t *testing.T) {
+	proxy, url := proxyTo(t, testDatabase(t))
+
+	previousDelay, previousTimeout := minReconnectDelay, connectTimeout
+	minReconnectDelay, connectTimeout = 50*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { minReconnectDelay, connectTimeout = previousDelay, previousTimeout })
+
+	listener := openListener(t, url)
+	var reconnects atomic.Int32
+	listener.OnReconnect(func() { reconnects.Add(1) })
+
+	proxy.silent.Store(true)
+	proxy.cut()
+	time.Sleep(time.Second) // by now the listener is in an attempt nobody answers
+	if got := reconnects.Load(); got != 0 {
+		t.Fatalf("%d reconnects through a proxy that answers nothing", got)
+	}
+
+	proxy.silent.Store(false)
+	waitFor(t, "the listener to reconnect once the server answers again", func() bool { return reconnects.Load() > 0 })
+}
+
+// The first connection is bounded the same way, also when the caller's
+// context has no deadline.
+func TestOpenListenerGivesUpOnASilentServer(t *testing.T) {
+	proxy, url := proxyTo(t, testDatabase(t))
+	proxy.silent.Store(true)
+
+	previous := connectTimeout
+	connectTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { connectTimeout = previous })
+
+	done := make(chan error, 1)
+	go func() {
+		l, err := OpenListener(context.Background(), url)
+		if err == nil {
+			_ = l.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("OpenListener succeeded through a proxy that answers nothing")
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("OpenListener still waits for a server that answers nothing")
 	}
 }
