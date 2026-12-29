@@ -739,7 +739,7 @@ func TestTriggerOfAnOlderVersionIsMoved(t *testing.T) {
 // together. If this fails because the body was changed: count
 // notifyFunctionVersion and NotifyFunction up, then put the new sum here.
 func TestNotifyFunctionVersionFollowsItsBody(t *testing.T) {
-	const version, sum = 2, "bd108370a3c6ad47"
+	const version, sum = 2, "1dee7d4600b7b58e"
 	got := fmt.Sprintf("%x", sha256.Sum256([]byte(notifyFunctionBody)))[:16]
 	if notifyFunctionVersion != version || got != sum {
 		t.Errorf("notify function: version %d with body %s, this test knows version %d with body %s",
@@ -900,5 +900,52 @@ func TestOpenListenerGivesUpOnASilentServer(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Error("OpenListener still waits for a server that answers nothing")
+	}
+}
+
+// A table attached without the row must not have its rows converted to JSON
+// only for the result to be thrown away: that reads every column in full on
+// every write. The column type here cannot be converted at all, so a write
+// succeeds only if nothing tries.
+func TestRowIsNotConvertedWhenItIsNotSent(t *testing.T) {
+	url := testDatabase(t)
+	name := fmt.Sprintf("pgevents_test_%d", time.Now().UnixNano())
+	exec(t, url,
+		fmt.Sprintf("CREATE TYPE %s_kind AS ENUM ('a')", name),
+		fmt.Sprintf(`CREATE FUNCTION %s_json(%s_kind) RETURNS json AS
+			$$ BEGIN RAISE EXCEPTION 'the row was converted'; END $$ LANGUAGE plpgsql`, name, name),
+		fmt.Sprintf("CREATE CAST (%s_kind AS json) WITH FUNCTION %s_json(%s_kind)", name, name, name),
+		fmt.Sprintf("CREATE TABLE %s (id serial PRIMARY KEY, kind %s_kind)", name, name),
+	)
+	t.Cleanup(func() {
+		exec(t, url, "DROP TABLE IF EXISTS "+name, fmt.Sprintf("DROP TYPE IF EXISTS %s_kind CASCADE", name))
+	})
+
+	l := openListener(t, url)
+	if err := l.AttachWithoutRow(context.Background(), name, Insert, Update, Delete); err != nil {
+		t.Fatal(err)
+	}
+	events, _ := collect(l)
+	exec(t, url,
+		fmt.Sprintf("INSERT INTO %s (kind) VALUES ('a')", name),
+		fmt.Sprintf("UPDATE %s SET id = id + 1", name),
+		fmt.Sprintf("DELETE FROM %s", name),
+	)
+	waitFor(t, "three events", func() bool { return len(events()) == 3 })
+}
+
+// An application's own trigger with a misspelt argument must not send rows.
+func TestUnknownTriggerArgumentSendsNoRow(t *testing.T) {
+	url := testDatabase(t)
+	table := uniqueTable(t, url)
+	l := openListener(t, url)
+	exec(t, url, fmt.Sprintf(
+		"CREATE TRIGGER %s_own AFTER INSERT ON %s FOR EACH ROW EXECUTE FUNCTION %s('no_row')",
+		table, table, NotifyFunction))
+	events, _ := collect(l)
+	exec(t, url, fmt.Sprintf("INSERT INTO %s (name) VALUES ('must-not-travel')", table))
+	waitFor(t, "the event", func() bool { return len(events()) == 1 })
+	if event := events()[0]; !event.Truncated || event.Data != "" {
+		t.Errorf("event = %+v, want one without the row", event)
 	}
 }

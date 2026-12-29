@@ -29,6 +29,9 @@ const notifyPayloadLimit = 7999
 // without the row in them.
 const withoutRowArgument = "norow"
 
+// withRowArgument asks for the row; so does a trigger without any argument.
+const withRowArgument = "row"
+
 // NotifyFunction is the trigger function every trigger of this package calls.
 // It is exported for applications that install triggers of their own next to
 // the ones Attach installs - one that fires only for some columns, say - and
@@ -62,30 +65,37 @@ const legacyNotifyFunction = "pgevents_notify_event"
 var notifyFunctionBody = fmt.Sprintf(`
 
 		DECLARE
-				data json;
 				notification text;
 
 		BEGIN
 
-				-- Convert the old or new row to JSON, based on the kind of action.
-				-- Action = DELETE?             -> OLD row
-				-- Action = INSERT or UPDATE?   -> NEW row
-				IF (TG_OP = 'DELETE') THEN
-						data = row_to_json(OLD);
-				ELSE
-						data = row_to_json(NEW);
+				-- The first trigger argument says whether the row travels: none or
+				-- 'row' sends it, 'norow' does not. Anything else is taken as
+				-- 'norow', so that a misspelt argument cannot broadcast a table.
+				--
+				-- The row is only converted when it is going to be sent: converting
+				-- reads every column in full, large values included.
+				IF (TG_NARGS = 0 OR TG_ARGV[0] = '%s') THEN
+						-- DELETE has only the old row, INSERT and UPDATE send the new one.
+						-- The row is a JSON string inside the JSON of the notification.
+						IF (TG_OP = 'DELETE') THEN
+								notification = json_build_object(
+																	'table', TG_TABLE_NAME,
+																	'action', TG_OP,
+																	'data', row_to_json(OLD)::text)::text;
+						ELSE
+								notification = json_build_object(
+																	'table', TG_TABLE_NAME,
+																	'action', TG_OP,
+																	'data', row_to_json(NEW)::text)::text;
+						END IF;
 				END IF;
 
-				-- Construct the notification as a JSON string.
-				notification = json_build_object(
-													'table', TG_TABLE_NAME,
-													'action', TG_OP,
-													'data', data::text)::text;
-
-				-- A trigger installed with 'norow' reports that something changed and
-				-- nothing about what: a notification reaches every connection that
-				-- listens, whatever it may read from the table itself.
-				IF (TG_NARGS > 0 AND TG_ARGV[0] = '%s') THEN
+				-- Without the row: because the trigger asks for that, or because
+				-- NOTIFY rejects payloads of 8000 bytes or more. An error here
+				-- would abort the INSERT, UPDATE or DELETE that fired the trigger;
+				-- this way the write itself still succeeds.
+				IF notification IS NULL OR octet_length(notification) > %d THEN
 						notification = json_build_object(
 															'table', TG_TABLE_NAME,
 															'action', TG_OP,
@@ -93,25 +103,13 @@ var notifyFunctionBody = fmt.Sprintf(`
 															'truncated', true)::text;
 				END IF;
 
-				-- NOTIFY rejects payloads of 8000 bytes or more, and an error here
-				-- aborts the INSERT, UPDATE or DELETE that fired the trigger. Send the
-				-- event without the row instead, so the write itself still succeeds.
-				IF octet_length(notification) > %d THEN
-						notification = json_build_object(
-															'table', TG_TABLE_NAME,
-															'action', TG_OP,
-															'data', '',
-															'truncated', true)::text;
-				END IF;
-
-				-- Execute pg_notify(channel, notification)
 				PERFORM pg_notify('pgevents_event', notification);
 
 				-- Result is ignored since this is an AFTER trigger
 				RETURN NULL;
 		END;
 
-	`, withoutRowArgument, notifyPayloadLimit)
+	`, withRowArgument, notifyPayloadLimit)
 
 func createFunction() string {
 	return fmt.Sprintf("CREATE OR REPLACE FUNCTION %s() RETURNS TRIGGER AS $pgevents$%s$pgevents$ LANGUAGE plpgsql",
