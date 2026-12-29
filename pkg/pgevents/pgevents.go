@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -135,7 +136,7 @@ type OnReconnect func()
 func OpenListener(ctx context.Context, connectionString string) (*Listener, error) {
 	config, err := pgx.ParseConfig(connectionString)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse the connection string: %w", err)
+		return nil, parseFailure(err)
 	}
 
 	// A connection attempt needs a limit of its own. Without one, an attempt
@@ -182,6 +183,58 @@ func OpenListener(ctx context.Context, connectionString string) (*Listener, erro
 
 	return l, nil
 }
+
+// parseFailure is the error for a connection string that cannot be parsed.
+//
+// The error of pgx quotes the connection string with the password blanked
+// out, which it can only do where it recognises the password: in a string it
+// could not parse, that is a guess, and "password = secret" or a quoted
+// password with an escaped quote come through as they are. Errors end up in
+// logs, so this one carries no part of the connection string - only which of
+// the fixed reasons pgx gave. For the same reason it does not wrap the error
+// of pgx, whose ConnString field holds the whole string.
+func parseFailure(err error) error {
+	reason := "it is neither a valid URL nor valid keyword/value pairs"
+	text := err.Error()
+	for _, known := range parseFailures {
+		// pgx writes: cannot parse `<connection string>`: <reason> ...
+		if strings.Contains(text, "`: "+known) {
+			reason = known
+		}
+	}
+	for _, known := range parseFailureDetails {
+		if strings.HasSuffix(text, "("+known+")") {
+			reason = known
+		}
+	}
+	return fmt.Errorf("failed to parse the connection string: %s", reason)
+}
+
+// parseFailures are the reasons pgx gives that say what is wrong without
+// repeating a value from the connection string, and parseFailureDetails the
+// more precise ones it may add in parentheses at the end.
+var (
+	parseFailures = []string{
+		"failed to parse as URL",
+		"failed to parse as keyword/value",
+		"invalid port",
+		"invalid connect_timeout",
+		"invalid sslcertmode",
+		"failed to configure TLS",
+		"failed to read service",
+		"invalid require_auth",
+		"invalid min_protocol_version",
+		"invalid max_protocol_version",
+		"unknown target_session_attrs value",
+		"unknown channel_binding value",
+		"could not match",
+	}
+	parseFailureDetails = []string{
+		"sslmode is invalid",
+		"invalid keyword/value",
+		"unterminated quoted string in connection info string",
+	}
+)
 
 // Attach installs a trigger on table that reports inserts, updates and deletes.
 // TRUNCATE is not reported, nor are writes made while triggers are switched

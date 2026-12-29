@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -1023,5 +1024,55 @@ func TestCheckServerVersion(t *testing.T) {
 	}
 	if err := checkServerVersion(130014); err == nil || !strings.Contains(err.Error(), "this server is 13.14") {
 		t.Errorf("checkServerVersion(130014) = %v, want it to name the server's version", err)
+	}
+}
+
+// A connection string that cannot be parsed must not show up in the error,
+// which is likely to be logged. pgx blanks out the password where it
+// recognises one, and in a string it could not parse that is a guess.
+func TestParseErrorDoesNotContainThePassword(t *testing.T) {
+	for _, connectionString := range []string{
+		"host=localhost password=S3cr3tPw sslmode=bogus",
+		"host=localhost password = S3cr3tPw sslmode=bogus",
+		`host=localhost password='it\'s S3cr3tPw' sslmode=bogus`,
+		"host=localhost user=app password='S3cr3tPw",
+		"host=localhost password=S3cr3tPw port=nope",
+		"postgres://app:S3cr3tPw@localhost:nope/db",
+		"postgres://app:S3cr/3tPw@localhost/db",
+		"postgres://app:S3cr3tPw@localhost/db?sslmode=bogus",
+		"postgres://app:S3cr3tPw@localhost/db?connect_timeout=soon",
+	} {
+		_, err := OpenListener(context.Background(), connectionString)
+		if err == nil {
+			t.Errorf("%q: no error", connectionString)
+			continue
+		}
+		text := err.Error()
+		for unwrapped := errors.Unwrap(err); unwrapped != nil; unwrapped = errors.Unwrap(unwrapped) {
+			text += fmt.Sprintf(" %+v", unwrapped)
+		}
+		if strings.Contains(text, "S3cr") || strings.Contains(text, "3tPw") {
+			t.Errorf("%q: the error contains the password: %s", connectionString, text)
+		}
+		if !strings.HasPrefix(text, "failed to parse the connection string: ") {
+			t.Errorf("%q: error = %s", connectionString, text)
+		}
+	}
+}
+
+// The error still says what kind of mistake it is.
+func TestParseErrorNamesTheReason(t *testing.T) {
+	for connectionString, reason := range map[string]string{
+		"host=localhost sslmode=bogus":             "sslmode is invalid",
+		"host=localhost port=nope":                 "invalid port",
+		"host=localhost connect_timeout=soon":      "invalid connect_timeout",
+		"host=localhost user='app":                 "unterminated quoted string in connection info string",
+		"postgres://app@local host/db":             "failed to parse as URL",
+		"host=localhost target_session_attrs=some": "unknown target_session_attrs value",
+	} {
+		_, err := OpenListener(context.Background(), connectionString)
+		if err == nil || !strings.HasSuffix(err.Error(), ": "+reason) {
+			t.Errorf("%q: error = %v, want the reason %q", connectionString, err, reason)
+		}
 	}
 }
