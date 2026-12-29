@@ -34,6 +34,20 @@ var (
 	maxReconnectDelay = time.Minute
 )
 
+// lockTimeout is how long one attempt to install a trigger waits for the lock
+// on the table, and lockRetryDelay how long it then leaves the table alone.
+// See attach. Vars so the tests can shorten them.
+var (
+	lockTimeout    = 2 * time.Second
+	lockRetryDelay = time.Second
+)
+
+// lockNotAvailable is the SQLSTATE of a lock_timeout that ran out.
+const lockNotAvailable = "55P03"
+
+// notifyFunction is the trigger function every trigger of this package calls.
+const notifyFunction = "pgevents_notify_event"
+
 type Listener struct {
 	closeOnce sync.Once
 	closeErr  error
@@ -139,10 +153,7 @@ func (l *Listener) AttachActions(ctx context.Context, table string, actions ...A
 	if err != nil {
 		return fmt.Errorf("failed to attach listener: %w", err)
 	}
-	if err := setup(ctx, l.db, dropTrigger(table), createTrigger(table, ordered, true)); err != nil {
-		return fmt.Errorf("failed to attach listener: %w", err)
-	}
-	return nil
+	return l.attach(ctx, table, ordered, true)
 }
 
 // AttachWithoutRow installs a trigger that reports a change without the row in
@@ -157,10 +168,64 @@ func (l *Listener) AttachWithoutRow(ctx context.Context, table string, actions .
 	if err != nil {
 		return fmt.Errorf("failed to attach listener: %w", err)
 	}
-	if err := setup(ctx, l.db, dropTrigger(table), createTrigger(table, ordered, false)); err != nil {
-		return fmt.Errorf("failed to attach listener: %w", err)
+	return l.attach(ctx, table, ordered, false)
+}
+
+// attach installs the trigger unless the table already has exactly that one.
+//
+// Installing it needs a lock on the table that waits for transactions which
+// wrote to it and are still open, and everybody who wants to write queues up
+// behind whoever waits. So each attempt waits only for lockTimeout, steps
+// aside for lockRetryDelay to let the queue drain, and tries again until the
+// context ends.
+func (l *Listener) attach(ctx context.Context, table string, actions []Action, withRow bool) error {
+	locked := false
+	for {
+		err := l.attachOnce(ctx, table, actions, withRow)
+		if err == nil {
+			return nil
+		}
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == lockNotAvailable {
+			locked = true
+		} else if !locked || ctx.Err() == nil {
+			return fmt.Errorf("failed to attach listener: %w", err)
+		}
+		// The context can also end in the middle of an attempt. If earlier
+		// attempts found the table locked, that is still the reason to give.
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("failed to attach listener: the table stayed locked by other transactions: %w", err)
+		case <-time.After(lockRetryDelay):
+		}
 	}
-	return nil
+}
+
+func (l *Listener) attachOnce(ctx context.Context, table string, actions []Action, withRow bool) error {
+	return inSetupTransaction(ctx, l.db, func(tx *sql.Tx) error {
+		// Nearly every start finds the trigger of the start before. Leaving it
+		// alone takes no lock on the table at all.
+		var installed int
+		err := tx.QueryRowContext(ctx, triggerIsInstalled,
+			identifier(table), rawTriggerName(table), notifyFunction+"()",
+			triggerType(actions), storedArguments(triggerArguments(withRow)),
+		).Scan(&installed)
+		if err != nil {
+			return err
+		}
+		if installed == 1 {
+			return nil
+		}
+
+		// SET LOCAL lasts until the end of this transaction. The value cannot
+		// be a parameter; it is a number of this package.
+		timeout := fmt.Sprintf("SET LOCAL lock_timeout = %d", lockTimeout.Milliseconds())
+		if _, err := tx.ExecContext(ctx, timeout); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, createTrigger(table, actions, withRow))
+		return err
+	})
 }
 
 // normalizeActions validates actions and puts them in a stable order.
@@ -186,11 +251,23 @@ func normalizeActions(actions []Action) ([]Action, error) {
 	return ordered, nil
 }
 
-// setup runs DDL statements in one transaction while holding a
+// setup runs DDL statements in a setup transaction.
+func setup(ctx context.Context, db *sql.DB, statements ...string) error {
+	return inSetupTransaction(ctx, db, func(tx *sql.Tx) error {
+		for _, statement := range statements {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// inSetupTransaction runs work in one transaction while holding a
 // transaction-scoped advisory lock, so applications starting at the same time
 // do not install the function or triggers concurrently. The lock is released
 // with the transaction, whatever happens.
-func setup(ctx context.Context, db *sql.DB, statements ...string) error {
+func inSetupTransaction(ctx context.Context, db *sql.DB, work func(*sql.Tx) error) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -199,11 +276,9 @@ func setup(ctx context.Context, db *sql.DB, statements ...string) error {
 		_ = tx.Rollback()
 		return err
 	}
-	for _, statement := range statements {
-		if _, err := tx.ExecContext(ctx, statement); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
+	if err := work(tx); err != nil {
+		_ = tx.Rollback()
+		return err
 	}
 	return tx.Commit()
 }

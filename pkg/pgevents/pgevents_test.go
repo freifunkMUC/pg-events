@@ -464,3 +464,179 @@ func TestListenerReconnects(t *testing.T) {
 		t.Errorf("event = %+v, want the row written after the reconnect", event)
 	}
 }
+
+// holdOpen runs statement in a transaction that stays open until the test
+// ends, the way a backup or a slow request keeps its locks.
+func holdOpen(t *testing.T, url string, statement string) {
+	t.Helper()
+	db, err := sql.Open("pgx", url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = tx.Rollback()
+		_ = db.Close()
+	})
+	if _, err := tx.Exec(statement); err != nil {
+		t.Fatalf("%s: %v", statement, err)
+	}
+}
+
+// Every start attaches its tables again. That used to drop and create the
+// trigger, which needs the table exclusively: it waited for the end of any
+// transaction that had read the table - a pg_dump holds one for the whole
+// backup - and every other query on the table queued up behind it.
+func TestAttachAgainDoesNotWaitForReaders(t *testing.T) {
+	url := testDatabase(t)
+	table := uniqueTable(t, url)
+	l := openListener(t, url)
+	if err := l.Attach(context.Background(), table); err != nil {
+		t.Fatal(err)
+	}
+	holdOpen(t, url, "SELECT count(*) FROM "+table)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := l.Attach(ctx, table); err != nil {
+		t.Errorf("attaching the same trigger again: %v", err)
+	}
+	// a trigger that does change is replaced without shutting readers out
+	if err := l.AttachWithoutRow(ctx, table, Insert); err != nil {
+		t.Errorf("attaching a changed trigger: %v", err)
+	}
+
+	events, _ := collect(l)
+	exec(t, url, fmt.Sprintf("INSERT INTO %s (name) VALUES ('a')", table))
+	waitFor(t, "the event of the replaced trigger", func() bool { return len(events()) == 1 })
+	if event := events()[0]; !event.Truncated {
+		t.Errorf("event = %+v, want one without the row", event)
+	}
+}
+
+// An unchanged trigger is left alone even while somebody writes to the table.
+func TestAttachAgainDoesNotWaitForWriters(t *testing.T) {
+	url := testDatabase(t)
+	table := uniqueTable(t, url)
+	l := openListener(t, url)
+	if err := l.AttachActions(context.Background(), table, Insert, Delete); err != nil {
+		t.Fatal(err)
+	}
+	holdOpen(t, url, fmt.Sprintf("INSERT INTO %s (name) VALUES ('uncommitted')", table))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// the same actions in another order are the same trigger
+	if err := l.AttachActions(ctx, table, Delete, Insert); err != nil {
+		t.Errorf("attaching the same trigger again: %v", err)
+	}
+}
+
+// Replacing a trigger has to wait for open transactions that wrote to the
+// table. While it waits, new writers queue up behind it, so it must not wait
+// in one piece: it gives up after a moment, lets them through and tries again.
+func TestAttachLetsWritersThroughWhileItWaits(t *testing.T) {
+	url := testDatabase(t)
+	table := uniqueTable(t, url)
+	l := openListener(t, url)
+	if err := l.Attach(context.Background(), table); err != nil {
+		t.Fatal(err)
+	}
+
+	previousTimeout, previousDelay := lockTimeout, lockRetryDelay
+	lockTimeout, lockRetryDelay = 200*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { lockTimeout, lockRetryDelay = previousTimeout, previousDelay })
+
+	holdOpen(t, url, fmt.Sprintf("INSERT INTO %s (name) VALUES ('uncommitted')", table))
+
+	attached := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		attached <- l.AttachWithoutRow(ctx, table, Insert)
+	}()
+
+	// give the attach time to start waiting, then write as any client would
+	time.Sleep(500 * time.Millisecond)
+	start := time.Now()
+	exec(t, url, fmt.Sprintf("INSERT INTO %s (name) VALUES ('meanwhile')", table))
+	if waited := time.Since(start); waited > 2*time.Second {
+		t.Errorf("a write waited %s behind the attach", waited)
+	}
+
+	err := <-attached
+	if err == nil || !strings.Contains(err.Error(), "stayed locked") {
+		t.Errorf("Attach = %v, want an error that says the table stayed locked", err)
+	}
+}
+
+// Once the other transaction is over, the attach that was waiting gets through.
+func TestAttachSucceedsWhenTheLockIsReleased(t *testing.T) {
+	url := testDatabase(t)
+	table := uniqueTable(t, url)
+	l := openListener(t, url)
+
+	previousTimeout, previousDelay := lockTimeout, lockRetryDelay
+	lockTimeout, lockRetryDelay = 100*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { lockTimeout, lockRetryDelay = previousTimeout, previousDelay })
+
+	db, err := sql.Open("pgx", url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(fmt.Sprintf("INSERT INTO %s (name) VALUES ('first')", table)); err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(700*time.Millisecond, func() { _ = tx.Commit() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := l.Attach(ctx, table); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	if got := triggerCount(t, url, table); got != 1 {
+		t.Errorf("%d triggers on the table, want 1", got)
+	}
+}
+
+// A trigger somebody disabled is not "already there": attaching the table
+// has always brought it back.
+func TestAttachEnablesADisabledTrigger(t *testing.T) {
+	url := testDatabase(t)
+	table := uniqueTable(t, url)
+	l := openListener(t, url)
+	if err := l.Attach(context.Background(), table); err != nil {
+		t.Fatal(err)
+	}
+	exec(t, url, fmt.Sprintf("ALTER TABLE %s DISABLE TRIGGER %s_events", table, table))
+	if err := l.Attach(context.Background(), table); err != nil {
+		t.Fatal(err)
+	}
+
+	events, _ := collect(l)
+	exec(t, url, fmt.Sprintf("INSERT INTO %s (name) VALUES ('a')", table))
+	waitFor(t, "an event from the trigger that was disabled", func() bool { return len(events()) == 1 })
+}
+
+func triggerCount(t *testing.T, url string, table string) int {
+	t.Helper()
+	db, err := sql.Open("pgx", url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var count int
+	err = db.QueryRow("SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass($1) AND NOT tgisinternal", table).Scan(&count)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return count
+}

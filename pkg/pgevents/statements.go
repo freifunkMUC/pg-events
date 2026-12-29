@@ -31,7 +31,7 @@ const withoutRowArgument = "norow"
 
 func procedure() string {
 	return fmt.Sprintf(`
-		CREATE OR REPLACE FUNCTION pgevents_notify_event() RETURNS TRIGGER AS $$
+		CREATE OR REPLACE FUNCTION %s() RETURNS TRIGGER AS $$
 
 		DECLARE
 				data json;
@@ -84,36 +84,107 @@ func procedure() string {
 		END;
 
 		$$ LANGUAGE plpgsql;
-	`, withoutRowArgument, notifyPayloadLimit)
+	`, notifyFunction, withoutRowArgument, notifyPayloadLimit)
 }
 
-// dropTrigger and createTrigger (re)install the trigger that reports the given
-// actions on table.
-func dropTrigger(table string) string {
-	return fmt.Sprintf("DROP TRIGGER IF EXISTS %s ON %s", triggerName(table), identifier(table))
-}
-
+// createTrigger installs the trigger that reports the given actions on table,
+// or replaces the one that is there. CREATE OR REPLACE asks for a lock that
+// lets other sessions keep reading the table; DROP TRIGGER would shut them out.
 func createTrigger(table string, actions []Action, withRow bool) string {
 	events := make([]string, len(actions))
 	for i, action := range actions {
 		events[i] = string(action)
 	}
-	arguments := ""
-	if !withRow {
-		// A constant of this package, not anything a caller passes in.
-		arguments = "'" + withoutRowArgument + "'"
+	arguments := make([]string, 0, 1)
+	for _, argument := range triggerArguments(withRow) {
+		arguments = append(arguments, literal(argument))
 	}
 	return fmt.Sprintf(
-		"CREATE TRIGGER %s AFTER %s ON %s FOR EACH ROW EXECUTE PROCEDURE pgevents_notify_event(%s)",
-		triggerName(table), strings.Join(events, " OR "), identifier(table), arguments,
+		"CREATE OR REPLACE TRIGGER %s AFTER %s ON %s FOR EACH ROW EXECUTE FUNCTION %s(%s)",
+		triggerName(table), strings.Join(events, " OR "), identifier(table), notifyFunction, strings.Join(arguments, ", "),
 	)
+}
+
+// triggerArguments are the arguments the trigger hands to the notify function.
+func triggerArguments(withRow bool) []string {
+	if withRow {
+		return nil
+	}
+	return []string{withoutRowArgument}
+}
+
+// storedArguments is how Postgres keeps those arguments in pg_trigger.tgargs:
+// one after the other, each followed by a zero byte.
+func storedArguments(arguments []string) []byte {
+	stored := []byte{}
+	for _, argument := range arguments {
+		stored = append(stored, argument...)
+		stored = append(stored, 0)
+	}
+	return stored
+}
+
+// The bits of pg_trigger.tgtype a trigger of this package has: it fires for
+// each row, after the statement (no "before" or "instead of" bit), on some of
+// the three actions.
+const (
+	triggerTypeRow    = 1 << 0
+	triggerTypeInsert = 1 << 2
+	triggerTypeDelete = 1 << 3
+	triggerTypeUpdate = 1 << 4
+)
+
+func triggerType(actions []Action) int {
+	bits := triggerTypeRow
+	for _, action := range actions {
+		switch action {
+		case Insert:
+			bits |= triggerTypeInsert
+		case Update:
+			bits |= triggerTypeUpdate
+		case Delete:
+			bits |= triggerTypeDelete
+		}
+	}
+	return bits
+}
+
+// triggerIsInstalled asks whether table already has exactly the trigger that
+// createTrigger would install. Its parameters: the table as an identifier, the
+// trigger's name, the notify function, tgtype and tgargs. A trigger somebody
+// disabled, restricted to columns or gave a condition does not count.
+const triggerIsInstalled = `
+	SELECT count(*) FROM pg_trigger t
+	WHERE t.tgrelid = to_regclass($1)
+	  AND t.tgname = $2::name
+	  AND NOT t.tgisinternal
+	  AND t.tgfoid = to_regprocedure($3)
+	  AND t.tgtype = $4
+	  AND t.tgargs = $5
+	  AND t.tgenabled = 'O'
+	  AND t.tgqual IS NULL
+	  AND t.tgattr::text = ''
+	  AND t.tgconstraint = 0`
+
+// literal turns a value into a SQL string constant. The E form reads the same
+// whatever standard_conforming_strings is set to.
+func literal(value string) string {
+	value = strings.ReplaceAll(value, `\`, `\\`)
+	value = strings.ReplaceAll(value, `'`, `''`)
+	return "E'" + value + "'"
 }
 
 // triggerName is the name of the trigger on that table. A trigger lives in the
 // schema of its table, so the schema is not part of its name.
 func triggerName(table string) string {
+	return pgx.Identifier{rawTriggerName(table)}.Sanitize()
+}
+
+// rawTriggerName is that name without the quoting, as pg_trigger stores it
+// (Postgres cuts it to 63 bytes, as it does with every name).
+func rawTriggerName(table string) string {
 	_, name := splitQualified(table)
-	return pgx.Identifier{identifierName(name) + "_events"}.Sanitize()
+	return identifierName(name) + "_events"
 }
 
 var unquotedIdentifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$]*$`)
