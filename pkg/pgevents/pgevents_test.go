@@ -23,6 +23,10 @@ func testDatabase(t *testing.T) string {
 	t.Helper()
 	url := os.Getenv("PGEVENTS_TEST_DATABASE_URL")
 	if url == "" {
+		// In CI a missing database must not look like passing tests.
+		if os.Getenv("CI") != "" {
+			t.Fatal("PGEVENTS_TEST_DATABASE_URL not set")
+		}
 		t.Skip("PGEVENTS_TEST_DATABASE_URL not set")
 	}
 	return url
