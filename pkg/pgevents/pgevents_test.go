@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	neturl "net/url"
 	"os"
 	"strings"
 	"sync"
@@ -1075,4 +1076,39 @@ func TestParseErrorNamesTheReason(t *testing.T) {
 			t.Errorf("%q: error = %v, want the reason %q", connectionString, err, reason)
 		}
 	}
+}
+
+// Once the notify function is there, a role that owns neither the function
+// nor the table can open a listener and attach, also a second time and with a
+// changed trigger: the TRIGGER privilege on the table is all it needs.
+func TestRoleWithoutOwnershipCanListenAndAttach(t *testing.T) {
+	url := testDatabase(t)
+	parsed, err := neturl.Parse(url)
+	if err != nil || !strings.HasPrefix(parsed.Scheme, "postgres") {
+		t.Skip("needs PGEVENTS_TEST_DATABASE_URL as a URL, to connect as another role")
+	}
+	table := uniqueTable(t, url)
+	_ = openListener(t, url) // installs the function as the role of the URL
+
+	role := fmt.Sprintf("pgevents_test_role_%d", time.Now().UnixNano())
+	exec(t, url,
+		fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD 'pgevents-test'", role),
+		fmt.Sprintf("GRANT TRIGGER ON %s TO %s", table, role),
+	)
+	t.Cleanup(func() { exec(t, url, "DROP OWNED BY "+role, "DROP ROLE "+role) })
+	parsed.User = neturl.UserPassword(role, "pgevents-test")
+
+	l := openListener(t, parsed.String())
+	for i := 0; i < 2; i++ {
+		if err := l.Attach(context.Background(), table); err != nil {
+			t.Fatalf("Attach number %d: %v", i+1, err)
+		}
+	}
+	if err := l.AttachWithoutRow(context.Background(), table, Insert); err != nil {
+		t.Fatalf("attaching a changed trigger: %v", err)
+	}
+
+	events, _ := collect(l)
+	exec(t, url, fmt.Sprintf("INSERT INTO %s (name) VALUES ('a')", table))
+	waitFor(t, "the event", func() bool { return len(events()) == 1 })
 }
